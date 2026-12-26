@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>CoinNavi 目的地送信</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  html,body{margin:0;padding:0;font-family:sans-serif;height:100%}
+  #bar{padding:8px;background:#123;color:#fff}
+  #bar button{font-size:16px;padding:8px 14px;margin:2px;border-radius:8px;border:0}
+  #connect{background:#2a7;color:#fff}
+  #send{background:#f80;color:#fff;font-weight:bold}
+  #send:disabled{background:#888}
+  #status{font-size:14px;margin-top:4px;white-space:pre-wrap}
+  #search{display:flex;gap:4px;padding:6px;background:#eee}
+  #q{flex:1;font-size:16px;padding:8px}
+  #map{height:calc(100% - 150px);min-height:300px}
+  #coords{padding:6px 8px;font-size:15px;background:#fff8e1}
+</style>
+</head>
+<body>
+<div id="bar">
+  <button id="connect">CoinNaviに接続</button>
+  <button id="locate">現在地</button>
+  <button id="send" disabled>目的地を送信</button>
+  <div id="status">未接続。地図をタップして目的地を選んでね。</div>
+</div>
+<div id="search">
+  <input id="q" placeholder="場所を検索（例：上野駅）">
+  <button id="searchBtn">検索</button>
+</div>
+<div id="coords">目的地：未選択</div>
+<div id="map"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const SERVICE_UUID = '7c9e0001-8f3a-4b2c-9d1e-5a6b7c8d9e0f';
+const DEST_UUID    = '7c9e0002-8f3a-4b2c-9d1e-5a6b7c8d9e0f';
+const STATUS_UUID  = '7c9e0003-8f3a-4b2c-9d1e-5a6b7c8d9e0f';
+
+const statusEl = document.getElementById('status');
+const coordsEl = document.getElementById('coords');
+const sendBtn  = document.getElementById('send');
+function log(msg){ statusEl.textContent = msg; }
+
+const map = L.map('map').setView([35.681236, 139.767125], 15); // 東京駅
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19,
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+}).addTo(map);
+
+let dest = null;      // {lat, lon, name}
+let marker = null;
+function setDest(lat, lon, name){
+  dest = {lat, lon, name: name || ''};
+  if (marker) marker.remove();
+  marker = L.marker([lat, lon]).addTo(map);
+  if (name) marker.bindPopup(name).openPopup();
+  coordsEl.textContent = '目的地：' + (name ? name + ' ' : '') +
+    lat.toFixed(6) + ', ' + lon.toFixed(6);
+  sendBtn.disabled = !destChar;
+}
+map.on('click', e => setDest(e.latlng.lat, e.latlng.lng, ''));
+
+document.getElementById('locate').onclick = () => {
+  if (!navigator.geolocation) { log('このブラウザは位置情報に対応してないよ。'); return; }
+  navigator.geolocation.getCurrentPosition(p => {
+    map.setView([p.coords.latitude, p.coords.longitude], 16);
+    L.circleMarker([p.coords.latitude, p.coords.longitude],
+      {radius:8, color:'#06c'}).addTo(map).bindPopup('現在地');
+  }, err => log('現在地が取れなかったよ: ' + err.message),
+  {enableHighAccuracy:true, timeout:10000});
+};
+
+// Nominatim検索（ボタンを押したときだけ問い合わせる）
+document.getElementById('searchBtn').onclick = async () => {
+  const q = document.getElementById('q').value.trim();
+  if (!q) return;
+  log('検索中…');
+  try {
+    const url = 'https://nominatim.openstreetmap.org/search?format=json&limit=1&accept-language=ja&q='
+      + encodeURIComponent(q);
+    const res = await fetch(url);
+    const data = await res.json();
+    if (!data.length) { log('見つからなかったよ。'); return; }
+    const r = data[0];
+    map.setView([+r.lat, +r.lon], 16);
+    setDest(+r.lat, +r.lon, r.display_name.split(',')[0]);
+    log('検索結果を目的地にしたよ。よければ送信してね。');
+  } catch(e){ log('検索に失敗したよ: ' + e.message); }
+};
+
+let device = null, destChar = null, statusChar = null;
+document.getElementById('connect').onclick = async () => {
+  if (!navigator.bluetooth) {
+    log('Web Bluetoothが使えないよ。AndroidのChromeで、HTTPSのページとして開いてね。');
+    return;
+  }
+  try {
+    log('CoinNaviを探してるよ…');
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{name: 'CoinNavi'}],
+      optionalServices: [SERVICE_UUID]
+    });
+    device.addEventListener('gattserverdisconnected', () => {
+      destChar = null; sendBtn.disabled = true;
+      log('切断されたよ。もう一度接続してね。');
+    });
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    destChar = await service.getCharacteristic(DEST_UUID);
+    statusChar = await service.getCharacteristic(STATUS_UUID);
+    await statusChar.startNotifications();
+    statusChar.addEventListener('characteristicvaluechanged', ev => {
+      const text = new TextDecoder().decode(ev.target.value);
+      log('Cardputerからの返事: ' + text);
+    });
+    sendBtn.disabled = !dest;
+    log('接続できたよ。地図をタップして目的地を選んで、送信してね。');
+  } catch(e){ log('接続に失敗したよ: ' + e.message); }
+};
+
+sendBtn.onclick = async () => {
+  if (!destChar || !dest) return;
+  const text = dest.lat.toFixed(6) + ',' + dest.lon.toFixed(6);
+  try {
+    await destChar.writeValueWithResponse(new TextEncoder().encode(text));
+    log('送信したよ: ' + text + '（Cardputerの画面と音を確認してね）');
+  } catch(e){ log('送信に失敗したよ: ' + e.message); }
+};
+</script>
+</body>
+</html>
